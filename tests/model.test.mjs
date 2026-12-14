@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 
 const source = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(/^\.pragma library\s*$/m, "")
-const M = new Function(source + "\nreturn { parseList, parseDetails, flatten, jobAt, jobCount, span, spanText, bytes, tone, timing, isActive }")()
+const M = new Function(source + "\nreturn { parseList, parseDetails, flatten, jobAt, jobCount, span, spanText, bytes, tone, timing, isActive, parseThemeColors, logParts, unitFileLine, countState }")()
 
 const job = (over = {}) => ({ scope: "user", unit: "a.service", kind: "service", name: "a", state: "running", ...over })
 
@@ -67,4 +67,25 @@ test("spans, bytes, tones and timing", () => {
   assert.deepEqual(M.timing({ kind: "timer", state: "scheduled", nextRun: 1100 }, 1000), ["timing.next", 100])
   assert.deepEqual(M.timing({ kind: "service", state: "running", since: 400 }, 1000), ["timing.for", 600])
   assert.equal(M.timing({ kind: "service", state: "stopped", since: 0 }, 1000), null)
+})
+
+test("theme colours: only known names with plain hex values", () => {
+  const c = M.parseThemeColors('green = "#9ece6a"\nred="#f7768e"\nblue = "url(x)"\nevil = "#000000"\nyellow = "#e0af68" # note')
+  assert.deepEqual(c, { green: "#9ece6a", red: "#f7768e" })
+})
+
+test("log lines split into time, ident and level", () => {
+  const p = M.logParts("Dec 14 18:42:19 python3[442197]: Traceback (most recent call last):")
+  assert.deepEqual([p.time, p.ident, p.level], ["18:42:19", "python3", "error"])
+  assert.equal(M.logParts("Dec  4 08:00:01 systemd[1]: Started Backup.").level, "good")
+  assert.equal(M.logParts("Dec 14 18:00:00 app[1]: warning: disk nearly full").level, "warning")
+  const odd = M.logParts("<b>not a journal line</b>")
+  assert.deepEqual([odd.time, odd.message, odd.level], ["", "<b>not a journal line</b>", "normal"])
+})
+
+test("unit file lines", () => {
+  assert.equal(M.unitFileLine("# /etc/x.service").kind, "comment")
+  assert.equal(M.unitFileLine("[Service]").kind, "section")
+  assert.deepEqual(M.unitFileLine("ExecStart=/usr/bin/x --a=b"), { kind: "pair", key: "ExecStart=", value: "/usr/bin/x --a=b" })
+  assert.equal(M.countState([{ jobs: [{ state: "running" }, { state: "failed" }, { state: "starting" }] }], ["running", "starting"]), 2)
 })

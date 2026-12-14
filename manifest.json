@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "herremig.background-jobs",
   "name": "Background Jobs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "herremig",
   "license": "MIT",
   "description": "Your own background jobs in the bar: the systemd services, timers and one-off jobs you added, with a note on what each is for, its status, logs and controls, and a notification when one fails.",

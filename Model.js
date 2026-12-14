@@ -176,3 +176,54 @@ function timing(job, now) {
   if ((job.state === "stopped" || job.state === "failed") && job.since > 0) return ["timing.stoppedAgo", now - job.since]
   return null
 }
+
+// The theme's named colours from colors.toml (`green = "#9ece6a"`), so the
+// panel can colour states the way the theme does. Only plain hex values.
+var THEME_COLORS = ["red", "yellow", "orange", "green", "cyan", "blue", "magenta"]
+
+function parseThemeColors(text) {
+  var out = {}
+  var lines = String(text || "").slice(0, 65536).split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var m = /^\s*([a-z_]+)\s*=\s*"(#[0-9A-Fa-f]{6})"\s*$/.exec(lines[i])
+    if (m && THEME_COLORS.indexOf(m[1]) !== -1) out[m[1]] = m[2]
+  }
+  return out
+}
+
+// A journal line in `journalctl -o short --no-hostname` layout, split for
+// colouring: "Dec 14 18:42:19 python3[42]: Updated" -> time, ident, message,
+// and how alarming the message sounds.
+function logParts(line) {
+  var text = String(line || "")
+  var m = /^([A-Z][a-z]{2} [ 0-9]\d \d\d:\d\d:\d\d) ([^:\s]+?(?:\[\d+\])?): ?(.*)$/.exec(text)
+  var parts = m ? { time: m[1].slice(7), ident: m[2].replace(/\[\d+\]$/, ""), message: m[3] } : { time: "", ident: "", message: text }
+  parts.level = logLevel(parts.message, parts.ident)
+  return parts
+}
+
+function logLevel(message, ident) {
+  var s = String(message)
+  if (/\b(error|errors|failed|failure|fatal|denied|traceback|exception|panic|segfault|refused|cannot|can't)\b/i.test(s)) return "error"
+  if (/\b(warn|warning|deprecated|timeout|timed out|retry|retrying)\b/i.test(s)) return "warning"
+  if (ident === "systemd" && /^(Started|Finished|Reloaded)\b/.test(s)) return "good"
+  if (ident === "systemd") return "quiet"
+  return "normal"
+}
+
+// One line of `systemctl cat`, split for colouring.
+function unitFileLine(line) {
+  var text = String(line || "")
+  if (/^\s*[#;]/.test(text)) return { kind: "comment", key: "", value: text }
+  if (/^\s*\[[^\]]+\]\s*$/.test(text)) return { kind: "section", key: "", value: text }
+  var m = /^([A-Za-z0-9_-]+)(=)(.*)$/.exec(text)
+  if (m) return { kind: "pair", key: m[1] + "=", value: m[3] }
+  return { kind: "text", key: "", value: text }
+}
+
+function countState(groups, states) {
+  var n = 0
+  for (var i = 0; i < groups.length; i++)
+    for (var j = 0; j < groups[i].jobs.length; j++) if (states.indexOf(groups[i].jobs[j].state) !== -1) n++
+  return n
+}

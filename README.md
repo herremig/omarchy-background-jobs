@@ -20,6 +20,16 @@ leaves the desktop's plumbing out and shows the jobs that are yours:
 Pin any job from **Show everything** to keep it with yours, or hide one you
 don't care about.
 
+## Colours
+
+The panel takes its colours from your current Omarchy theme, so it changes
+when the theme does: green while running, blue when scheduled, yellow while
+starting or stopping, red when failed. Each group has its own colour too, and
+log lines that sound like errors or warnings are red or yellow. If a theme
+doesn't define one of these colours, the panel uses the theme's accent
+instead. The bar icon stays monochrome like the rest of the bar, and turns
+urgent only when something failed.
+
 ## What each job is for
 
 Every job shows its systemd description, and you can add a note of your own,
