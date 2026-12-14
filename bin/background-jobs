@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Data and actions for the Background Jobs Omarchy plugin.
+
+Background Jobs lists *your* background jobs: the systemd services, timers
+and one-off `systemd-run` jobs you or your apps added, leaving out the units
+the desktop itself runs on (PipeWire, portals, gvfs, D-Bus, the keyring...).
+
+  background-jobs list [--notify]          every job as JSON, grouped
+  background-jobs details <scope> <unit>   one job: status, resources, logs, unit file
+  background-jobs action <scope> <unit> <start|stop|restart|enable|disable|run>
+  background-jobs note <scope> <unit> [text]   set (or clear) your note on a job
+  background-jobs pin|unpin|hide|unhide <scope> <unit>
+
+<scope> is "user" (systemctl --user) or "system". Output is JSON on stdout.
+
+Which jobs count as yours:
+  user    every user service and timer except the desktop's plumbing
+          (PLUMBING_USER), since most of them come from packages that put
+          their unit files in /usr/lib/systemd/user next to PipeWire's;
+  system  units whose file is in /etc/systemd/system, except systemd's and
+          Omarchy's boot plumbing (PLUMBING_SYSTEM);
+  both    transient units (systemd-run), and anything you pinned.
+Anything you hid is left out. A service that one of your timers starts is
+shown on the timer's row rather than on its own.
+
+Your notes, pins and hidden jobs live in ~/.config/omarchy/background-jobs.json
+(BACKGROUND_JOBS_CONFIG overrides it). Which failures were already announced
+is kept per login in $XDG_RUNTIME_DIR, so a job that fails gets one
+notification, and another one only after it recovered and failed again.
+"""
+
+import fcntl
+import fnmatch
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+CONFIG = os.environ.get("BACKGROUND_JOBS_CONFIG") or os.path.join(HOME, ".config/omarchy/background-jobs.json")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+STATE = os.environ.get("BACKGROUND_JOBS_STATE") or os.path.join(RUNTIME, "herremig.background-jobs.failed.json")
+SYSTEM_DIR = os.environ.get("BACKGROUND_JOBS_SYSTEM_DIR") or "/etc/systemd/system"
+USER_DIRS = [os.path.join(HOME, ".config/systemd/user"), os.path.join(HOME, ".local/share/systemd/user")]
+
+SCOPES = ("user", "system")
+VERBS = ("start", "stop", "restart", "enable", "disable", "run")
+UNIT_RE = re.compile(r"^[A-Za-z0-9:_.@\\-]{1,200}\.(service|timer)$")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+NOTE_MAX = 300
+MAX_UNITS = 1500
+
+# The desktop's own user units. Pin one to show it anyway.
+PLUMBING_USER = [
+    "pipewire*", "wireplumber*", "filter-chain*", "pulseaudio*",
+    "xdg-*", "dbus*", "at-spi*", "dconf*", "gvfs-*", "flatpak-*",
+    "gnome-keyring*", "gcr-ssh-agent*", "ssh-agent*", "gpg-agent*", "dirmngr*", "keyboxd*", "p11-kit*",
+    "systemd-*", "wayland-*", "uwsm*", "app-*@autostart.service",
+    "obex*", "mpris-proxy*", "grub-boot-success*", "speech-dispatcher*",
+    "evolution-*", "tracker-*", "gnome-*", "org.gnome.*", "org.freedesktop.*",
+]
+# Units in /etc/systemd/system that are part of the OS rather than yours.
+PLUMBING_SYSTEM = [
+    "systemd-*", "plymouth-*", "getty*", "serial-getty*", "autovt@*", "container-getty*",
+    "dbus*", "display-manager*", "user@*", "user-runtime-dir@*",
+]
+
+PROPS = [
+    "Id", "Description", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState",
+    "FragmentPath", "Transient", "Triggers", "TriggeredBy", "NextElapseUSecRealtime",
+    "LastTriggerUSec", "ActiveEnterTimestamp", "InactiveEnterTimestamp", "Type", "MainPID",
+    "ExecMainStartTimestamp",
+]
+DETAIL_PROPS = PROPS + [
+    "ExecStart", "ExecMainCode", "ExecMainStatus", "MemoryCurrent", "CPUUsageNSec", "ControlGroup",
+    "Documentation", "DropInPaths", "NRestarts", "TasksCurrent", "User", "WorkingDirectory",
+]
+
+
+# ------------------------------------------------------------------ helpers
+
+def out(data, code=0):
+    sys.stdout.write(json.dumps(data, ensure_ascii=False) + "\n")
+    sys.exit(code)
+
+
+def fail(message, code=2):
+    out({"ok": False, "error": message}, code)
+
+
+def clean(value, limit):
+    """Untrusted text, made single-line-safe and bounded."""
+    text = ANSI_RE.sub("", str(value if value is not None else ""))
+    return CONTROL_RE.sub("", text)[:limit]
+
+
+def run(cmd, timeout=10, cap=4 * 1024 * 1024):
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return 124, "", str(err)
+    stdout = proc.stdout[:cap].decode("utf-8", "replace")
+    stderr = proc.stderr[:8192].decode("utf-8", "replace")
+    return proc.returncode, stdout, stderr
+
+
+def systemctl(scope, *args):
+    return ["systemctl", "--user"] + list(args) if scope == "user" else ["systemctl"] + list(args)
+
+
+def check_target(scope, unit):
+    if scope not in SCOPES:
+        fail("scope must be user or system")
+    if not UNIT_RE.match(unit or "") or "@." in unit:
+        fail("not a service or timer unit name")
+
+
+def stamp(value):
+    """systemctl --timestamp=unix values look like "@1797128412"."""
+    m = re.match(r"^@(\d+)", value or "")
+    return int(m.group(1)) if m else 0
+
+
+def number(value):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return None if n < 0 or n >= 2**63 else n
+
+
+def display_name(unit):
+    """systemd escapes names (\\x2d for "-"); show the readable form, without the suffix."""
+    name = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), unit)
+    return re.sub(r"\.(service|timer)$", "", name)
+
+
+def matches(unit, patterns):
+    return any(fnmatch.fnmatchcase(unit, p) for p in patterns)
+
+
+# ------------------------------------------------------------------ config
+
+def load_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            data = json.loads(f.read(1024 * 1024))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    notes = data.get("notes") if isinstance(data.get("notes"), dict) else {}
+    keyed = lambda k: isinstance(k, str) and ":" in k and k.split(":", 1)[0] in SCOPES and UNIT_RE.match(k.split(":", 1)[1])
+    return {
+        "notes": {k: clean(v, NOTE_MAX) for k, v in list(notes.items())[:2000] if keyed(k) and isinstance(v, str) and v.strip()},
+        "pinned": sorted({k for k in (data.get("pinned") or [])[:2000] if keyed(k)}) if isinstance(data.get("pinned"), list) else [],
+        "hidden": sorted({k for k in (data.get("hidden") or [])[:2000] if keyed(k)}) if isinstance(data.get("hidden"), list) else [],
+    }
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".background-jobs.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------------ systemd
+
+def parse_show(text):
+    units, cur = {}, {}
+    for line in text.splitlines() + [""]:
+        if not line:
+            if cur.get("Id"):
+                units[cur["Id"]] = cur
+            cur = {}
+            continue
+        key, sep, value = line.partition("=")
+        if sep and key not in cur:
+            cur[key] = value
+    return units
+
+
+def show(scope, names, props):
+    found = {}
+    names = list(names)
+    for i in range(0, len(names), 200):
+        code, stdout, _ = run(systemctl(scope, "show", "--timestamp=unix", "--no-pager", "-p", ",".join(props), "--") + names[i:i + 200])
+        found.update(parse_show(stdout))
+    return found
+
+
+def unit_files(dirs):
+    """Unit files you wrote: regular files, not the symlinks `enable` makes."""
+    names = set()
+    for d in dirs:
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for name in entries:
+            path = os.path.join(d, name)
+            if UNIT_RE.match(name) and "@." not in name and os.path.isfile(path) and not os.path.islink(path):
+                names.add(name)
+    return names
+
+
+def loaded_units(scope):
+    code, stdout, _ = run(systemctl(scope, "list-units", "--all", "--type=service,timer", "--output=json", "--no-pager"))
+    try:
+        rows = json.loads(stdout) if code == 0 else []
+    except ValueError:
+        rows = []
+    return {r.get("unit") for r in rows if isinstance(r, dict) and UNIT_RE.match(str(r.get("unit", "")))}
+
+
+def origin(scope, unit, props):
+    """Why a unit counts as yours ("custom", "package", "transient"), or None."""
+    plumbing = PLUMBING_USER if scope == "user" else PLUMBING_SYSTEM
+    if props.get("Transient") == "yes":
+        # D-Bus starts portals and the like as transient units too.
+        return None if matches(unit, plumbing) else "transient"
+    path = props.get("FragmentPath", "")
+    if scope == "user":
+        if any(path.startswith(d + "/") for d in USER_DIRS):
+            return "custom"
+        return None if matches(unit, PLUMBING_USER) else "package"
+    if path.startswith(SYSTEM_DIR.rstrip("/") + "/") and not matches(unit, PLUMBING_SYSTEM):
+        return "custom"
+    return None
+
+
+def state_of(props):
+    active, sub = props.get("ActiveState", ""), props.get("SubState", "")
+    if active == "failed":
+        return "failed"
+    if active == "activating":
+        return "starting"
+    if active == "deactivating":
+        return "stopping"
+    if active == "active":
+        if props.get("Id", "").endswith(".timer"):
+            return "scheduled"
+        return "done" if sub == "exited" else "running"
+    return "off" if props.get("Id", "").endswith(".timer") else "stopped"
+
+
+def job(scope, unit, props, cfg, why, service=None):
+    key = scope + ":" + unit
+    state = state_of(props)
+    if service is not None:
+        svc_state = state_of(service)
+        if svc_state in ("running", "starting", "stopping"):
+            state = svc_state
+        elif svc_state == "failed" and state != "failed":
+            state = "failed"
+    kind = "timer" if unit.endswith(".timer") else ("transient" if why == "transient" else "service")
+    file_state = props.get("UnitFileState", "")
+    return {
+        "key": key,
+        "scope": scope,
+        "unit": unit,
+        "kind": kind,
+        "origin": why or "pinned",
+        "name": clean(display_name(unit), 120),
+        "description": clean(props.get("Description", ""), 200) if props.get("Description") != unit else "",
+        "note": cfg["notes"].get(key, ""),
+        "state": state,
+        "failed": state == "failed",
+        "enabled": file_state,
+        "canEnable": file_state in ("enabled", "disabled", "enabled-runtime", "linked"),
+        "pinned": key in cfg["pinned"],
+        "hidden": key in cfg["hidden"],
+        "since": stamp(props.get("ActiveEnterTimestamp")) if props.get("ActiveState") in ("active", "activating") else stamp(props.get("InactiveEnterTimestamp")),
+        "nextRun": stamp(props.get("NextElapseUSecRealtime")),
+        # Timers that fire on an event (OnClockChange=...) keep no last
+        # trigger time: the service's last start is the next best thing.
+        "lastRun": stamp(props.get("LastTriggerUSec")) or (stamp(service.get("ExecMainStartTimestamp")) if service else 0),
+        "service": (props.get("Triggers", "").split() or [""])[0] if kind == "timer" else "",
+    }
+
+
+def collect(cfg):
+    """Every user and system service/timer, split into yours and the rest."""
+    mine, rest = [], []
+    for scope in SCOPES:
+        names = loaded_units(scope)
+        names |= unit_files(USER_DIRS if scope == "user" else [SYSTEM_DIR])
+        names |= {k.split(":", 1)[1] for k in cfg["pinned"] if k.startswith(scope + ":")}
+        names = sorted(n for n in names if "@." not in n)[:MAX_UNITS]
+        units = show(scope, names, PROPS)
+        units = {u: p for u, p in units.items() if p.get("LoadState") not in ("not-found", "bad-setting", "error", "masked")}
+
+        # A service a timer starts belongs on the timer's row.
+        folded = {}
+        for unit, props in units.items():
+            if unit.endswith(".timer"):
+                for svc in props.get("Triggers", "").split():
+                    folded[svc] = unit
+
+        for unit, props in sorted(units.items()):
+            key = scope + ":" + unit
+            why = origin(scope, unit, props)
+            timer = folded.get(unit)
+            if timer and (origin(scope, timer, units[timer]) or (scope + ":" + timer) in cfg["pinned"]):
+                continue
+            service = units.get((props.get("Triggers", "").split() or [""])[0]) if unit.endswith(".timer") else None
+            entry = job(scope, unit, props, cfg, why, service)
+            if (why or key in cfg["pinned"]) and key not in cfg["hidden"]:
+                mine.append(entry)
+            else:
+                rest.append(entry)
+    return mine, rest
+
+
+def group(jobs):
+    order = {"failed": 0, "running": 1, "starting": 1, "stopping": 1, "scheduled": 2, "done": 3}
+    sort = lambda j: (order.get(j["state"], 4), not j["pinned"], j["name"].lower())
+    groups = [
+        ("running", [j for j in jobs if j["kind"] == "transient"]),
+        ("services", [j for j in jobs if j["scope"] == "user" and j["kind"] == "service"]),
+        ("timers", [j for j in jobs if j["scope"] == "user" and j["kind"] == "timer"]),
+        ("system", [j for j in jobs if j["scope"] == "system" and j["kind"] != "transient"]),
+    ]
+    return [{"id": gid, "jobs": sorted(items, key=sort)} for gid, items in groups if items]
+
+
+# ------------------------------------------------------------------ notifications
+
+def notify_failures(jobs):
+    # Every monitor's bar runs its own copy of the panel: one at a time here,
+    # so a failure is announced once.
+    try:
+        os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
+        lock = open(STATE + ".lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError:
+        lock = None
+    try:
+        _notify_failures(jobs)
+    finally:
+        if lock:
+            lock.close()
+
+
+def _notify_failures(jobs):
+    failed = {j["key"]: j["name"] for j in jobs if j["failed"]}
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            seen = set(json.load(f))
+    except (OSError, ValueError, TypeError):
+        seen = set()
+    new = [k for k in failed if k not in seen]
+    for key in new[:5]:
+        # The notification body is markup: a unit name is data, not tags.
+        body = html.escape(failed[key] + (" (system)" if key.startswith("system:") else "") + " stopped with an error.")
+        run(["omarchy-notification-send", "--app-name", "Background Jobs", "-g", "\U000F1937", "-u", "normal",
+             "Background job failed", body], timeout=5)
+    if len(new) > 5:
+        run(["omarchy-notification-send", "--app-name", "Background Jobs", "-g", "\U000F1937",
+             "Background jobs failed", "%d more of your jobs failed." % (len(new) - 5)], timeout=5)
+    if set(failed) != seen:
+        try:
+            save_json(STATE, sorted(failed))
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------ details
+
+def argv_of(exec_start):
+    return "\n".join(m.strip() for m in re.findall(r"argv\[\]=(.*?) ; ", exec_start or ""))
+
+
+def vram_of(cgroup):
+    """GPU memory held by a unit's processes, from DRM fdinfo; None when unknown."""
+    if not cgroup:
+        return None
+    root = "/sys/fs/cgroup" + cgroup
+    pids = []
+    for dirpath, _, files in os.walk(root):
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(dirpath, "cgroup.procs")) as f:
+                    pids += [p.strip() for p in f if p.strip().isdigit()]
+            except OSError:
+                pass
+        if len(pids) > 200:
+            break
+    total, seen, readable = 0, set(), False
+    for pid in pids[:200]:
+        try:
+            fds = os.listdir("/proc/%s/fd" % pid)
+        except OSError:
+            continue
+        readable = True
+        for fd in fds:
+            try:
+                if not os.readlink("/proc/%s/fd/%s" % (pid, fd)).startswith("/dev/dri/"):
+                    continue
+                with open("/proc/%s/fdinfo/%s" % (pid, fd)) as f:
+                    info = dict(line.split(":", 1) for line in f.read(8192).splitlines() if ":" in line)
+            except (OSError, ValueError):
+                continue
+            client = (info.get("drm-pdev", "").strip(), info.get("drm-client-id", "").strip())
+            raw = (info.get("drm-total-vram") or info.get("drm-memory-vram") or "").split()
+            if not client[1] or client in seen or not raw:
+                continue
+            seen.add(client)
+            scale = {"KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}.get(raw[1] if len(raw) > 1 else "", 1)
+            try:
+                total += int(raw[0]) * scale
+            except ValueError:
+                pass
+    return total if readable else None
+
+
+def logs_of(scope, unit, lines=60, cap=32768):
+    unit_arg = "--user-unit=" + unit if scope == "user" else "--unit=" + unit
+    code, stdout, _ = run(["journalctl", unit_arg, "-n", str(lines), "--no-pager", "--no-hostname", "-o", "short", "-q"], timeout=8, cap=cap * 2)
+    text = stdout[-cap:]
+    rows = [clean(l, 400) for l in text.splitlines() if l.strip() and not l.startswith("-- No entries")]
+    return rows[-lines:]
+
+
+def unit_file_text(scope, unit, cap=16384):
+    code, stdout, _ = run(systemctl(scope, "cat", "--no-pager", "--", unit), timeout=5, cap=cap + 1)
+    text = ANSI_RE.sub("", stdout)
+    text = CONTROL_RE.sub("", text.replace("\t", "    "))
+    return text[:cap] + ("\n…" if len(text) > cap else "")
+
+
+def details(scope, unit):
+    check_target(scope, unit)
+    cfg = load_config()
+    found = show(scope, [unit], DETAIL_PROPS)
+    props = found.get(unit)
+    if not props or props.get("LoadState") == "not-found":
+        fail("no such unit: " + unit, 1)
+    service_unit = (props.get("Triggers", "").split() or [""])[0] if unit.endswith(".timer") else ""
+    service = show(scope, [service_unit], DETAIL_PROPS).get(service_unit) if service_unit else None
+    why = origin(scope, unit, props)
+    data = job(scope, unit, props, cfg, why, service)
+    run_props = service or props  # what actually runs: the timer's service
+    run_unit = service_unit or unit
+    path = props.get("FragmentPath", "")
+    data.update({
+        "documentation": clean(props.get("Documentation", ""), 300),
+        "fragment": clean(path, 400),
+        "dropIns": clean(props.get("DropInPaths", ""), 600),
+        "editable": bool(path) and os.access(path, os.W_OK),
+        "type": clean(run_props.get("Type", ""), 40),
+        "runUnit": run_unit,
+        "runState": state_of(run_props),
+        "pid": number(run_props.get("MainPID")) or 0,
+        "started": stamp(run_props.get("ActiveEnterTimestamp")),
+        "stopped": stamp(run_props.get("InactiveEnterTimestamp")),
+        "exitCode": clean(run_props.get("ExecMainCode", ""), 20),
+        "exitStatus": number(run_props.get("ExecMainStatus")),
+        "result": clean(run_props.get("Result", ""), 40),
+        "restarts": number(run_props.get("NRestarts")) or 0,
+        "memory": number(run_props.get("MemoryCurrent")),
+        "cpuNs": number(run_props.get("CPUUsageNSec")),
+        "tasks": number(run_props.get("TasksCurrent")),
+        "vram": vram_of(run_props.get("ControlGroup", "")),
+        "command": clean(argv_of(run_props.get("ExecStart", "")), 2000).strip(),
+        "runAs": clean(run_props.get("User", ""), 60),
+        "logs": logs_of(scope, run_unit),
+        "unitFile": unit_file_text(scope, unit),
+    })
+    data["ok"] = True
+    out(data)
+
+
+# ------------------------------------------------------------------ actions
+
+def action(scope, unit, verb):
+    check_target(scope, unit)
+    if verb not in VERBS:
+        fail("unknown action: " + verb)
+    target = unit
+    if verb == "run":
+        if not unit.endswith(".timer"):
+            fail("only a timer can be run now")
+        target = (show(scope, [unit], ["Id", "Triggers"]).get(unit, {}).get("Triggers", "").split() or [""])[0]
+        if not UNIT_RE.match(target):
+            fail("this timer starts nothing", 1)
+        verb = "start"
+    # Start, stop and restart return once systemd queued the job: a oneshot
+    # job can run for minutes, and the panel shows its progress anyway.
+    args = [verb, "--no-block"] if verb in ("start", "stop", "restart") else [verb]
+    # A system unit goes through polkit, which asks for your password.
+    code, _, stderr = run(systemctl(scope, *args, "--", target), timeout=30 if scope == "user" else 150)
+    if code != 0:
+        lines = [l for l in clean_lines(stderr) if l]
+        fail(lines[-1] if lines else "systemctl %s failed" % verb, 1)
+    out({"ok": True})
+
+
+def clean_lines(text):
+    return [clean(l, 300).strip() for l in text.splitlines()]
+
+
+def edit_config(op, scope, unit, text=None):
+    check_target(scope, unit)
+    key = scope + ":" + unit
+    cfg = load_config()
+    if op == "note":
+        note = clean(" ".join((text or "").split()), NOTE_MAX).strip()
+        if note:
+            cfg["notes"][key] = note
+        else:
+            cfg["notes"].pop(key, None)
+    else:
+        name = "pinned" if op in ("pin", "unpin") else "hidden"
+        items = set(cfg[name])
+        (items.add if op in ("pin", "hide") else items.discard)(key)
+        cfg[name] = sorted(items)
+        if op == "pin":
+            cfg["hidden"] = [k for k in cfg["hidden"] if k != key]
+        if op == "hide":
+            cfg["pinned"] = [k for k in cfg["pinned"] if k != key]
+    try:
+        save_json(CONFIG, cfg)
+    except OSError as err:
+        fail("could not save %s: %s" % (CONFIG, err.strerror), 1)
+    out({"ok": True})
+
+
+# ------------------------------------------------------------------ main
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__)
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "list":
+        cfg = load_config()
+        mine, others = collect(cfg)
+        if "--notify" in rest:
+            notify_failures(mine)
+        out({
+            "ok": True,
+            "generated": int(time.time()),
+            "failedCount": sum(1 for j in mine if j["failed"]),
+            "runningCount": sum(1 for j in mine if j["state"] in ("running", "starting")),
+            "groups": group(mine),
+            "others": sorted(others, key=lambda j: (not j["hidden"], j["scope"], j["name"].lower()))[:600],
+            "config": CONFIG,
+        })
+    elif cmd == "details" and len(rest) == 2:
+        details(*rest)
+    elif cmd == "action" and len(rest) == 3:
+        action(*rest)
+    elif cmd == "note" and len(rest) in (2, 3):
+        edit_config("note", rest[0], rest[1], rest[2] if len(rest) == 3 else "")
+    elif cmd in ("pin", "unpin", "hide", "unhide") and len(rest) == 2:
+        edit_config(cmd, *rest)
+    else:
+        fail("usage: background-jobs list|details|action|note|pin|unpin|hide|unhide …")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
