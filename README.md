@@ -70,6 +70,16 @@ omarchy bar put herremig.background-jobs --section right
 Needs `python3` (standard library only) and systemd. Optional: `node` to run
 the tests.
 
+## Uninstall
+
+```bash
+omarchy plugin remove herremig.background-jobs
+rm -f ~/.config/omarchy/background-jobs.json   # your notes, pins and hidden jobs
+```
+
+The list of failures already announced is in `$XDG_RUNTIME_DIR` and goes
+away at the next reboot. Your systemd jobs themselves are never touched.
+
 ## Keys
 
 | In the list | |
